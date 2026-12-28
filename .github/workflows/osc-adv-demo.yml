@@ -1,0 +1,87 @@
+name: OSC demo check
+on:
+  workflow_dispatch:
+    inputs:
+      target_ref: { description: '40-character commit SHA', required: true, type: string }
+      minutes: { description: 'Minutes of data before the picture', required: false, default: '11', type: string }
+permissions:
+  contents: read
+jobs:
+  demo:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        ref: ${{ inputs.target_ref }}
+        persist-credentials: false
+    - name: Provenance
+      run: |
+        echo "tested_target_ref=${{ inputs.target_ref }}"
+        printf 'checked-out SHA: %s\n' "$(git rev-parse HEAD)"
+    - name: Start the demo
+      working-directory: demo
+      run: docker compose up -d --build --quiet-pull
+    - name: Query every panel through Grafana
+      run: |
+        cat > /tmp/check.py <<'P'
+        import base64, json, sys, time, urllib.request
+        dash = json.load(open('grafana/vibration-dashboard.json'))
+        auth = 'Basic ' + base64.b64encode(b'admin:demo-password-change-me').decode()
+        topics = ['pump-01 (healthy)', 'pump-01 (outer-race defect)']
+        def ask(query):
+            now = int(time.time() * 1000)
+            body = {'from': str(now - 900000), 'to': str(now), 'queries': [{'refId': 'A', 'datasource': {'type': 'influxdb', 'uid': 'influxdb-vibration'},
+                    'query': query.replace('${bucket}', 'vibration').replace('${topic:regex}', '.*'), 'intervalMs': 2000, 'maxDataPoints': 500}]}
+            req = urllib.request.Request('http://localhost:3000/api/ds/query', json.dumps(body).encode(), {'Content-Type': 'application/json', 'Authorization': auth})
+            result = json.load(urllib.request.urlopen(req, timeout=20))['results']['A']
+            found = {}
+            for frame in result.get('frames', []):
+                for field, values in zip(frame['schema']['fields'], frame['data']['values']):
+                    if field['type'] == 'number' and values:
+                        labels = field.get('labels') or {}
+                        found[(labels.get('topic'), labels.get('_field') or field['name'])] = (len(values), values[-1])
+            return found
+        start = time.time()
+        while True:
+            try:
+                seen = {p['title']: ask(p['targets'][0]['query']) for p in dash['panels']}
+                empty = [t for t, f in seen.items() if {k[0] for k in f} != set(topics)]
+            except Exception as error:
+                seen, empty = {}, [repr(error)]
+            if not empty: break
+            if time.time() - start > 300: print('EMPTY', empty, seen); sys.exit(1)
+            time.sleep(5)
+        print('every panel has data for both topics after %d s' % (time.time() - start))
+        for title, found in seen.items():
+            print(title)
+            for key, (count, last) in sorted(found.items()): print('   ', key, count, 'values, last', last)
+        P
+        python3 /tmp/check.py
+    - name: Picture of the dashboard
+      run: |
+        sleep $(( ${{ inputs.minutes }} * 60 ))
+        python3 /tmp/check.py
+        mkdir /tmp/shot && cd /tmp/shot && npm init -y >/dev/null && npm i --no-audit --no-fund --silent puppeteer-core@24
+        cat > shot.js <<'J'
+        const p = require('puppeteer-core');
+        (async () => {
+          const b = await p.launch({ executablePath: '/usr/bin/google-chrome', args: ['--no-sandbox'] });
+          const page = await b.newPage();
+          await page.setViewport({ width: 1500, height: 1240 });
+          await page.goto('http://localhost:3000/d/vibration-live/?kiosk&from=now-10m&to=now', { waitUntil: 'load' });
+          await new Promise(r => setTimeout(r, 20000));
+          await page.screenshot({ path: '/tmp/shot/grafana-dashboard.png' });
+          await b.close();
+        })();
+        J
+        node shot.js
+    - name: Logs
+      if: always()
+      working-directory: demo
+      run: docker compose logs --no-color --tail 60 nodered; docker compose logs --no-color --tail 15 grafana
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: shot
+        path: /tmp/shot/grafana-dashboard.png
