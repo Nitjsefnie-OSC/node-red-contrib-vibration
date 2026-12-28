@@ -79,6 +79,9 @@ msg.bands = [
 廃止された版も残しています。多くの現場がいまだに仕様書にこれらの版を記載しているためです。
 どのプリセットもカスタム境界値で上書きでき、さらにメッセージごとに `msg.boundaries` で上書きできます。
 ゾーンが変わったときだけ出力するよう設定でき、この変化は `msg.topic` ごとに別々に追跡されます。
+オプションの **ヒステリシス**(%、既定はオフ)を設定すると、境界値付近の値でゾーンが行き来しなくなります。
+より良いゾーンへは、値が境界値をその割合だけ下回ったときに戻ります(5 %、境界値 2.8 mm/s なら 2.66 mm/s 未満)。
+より悪いゾーンへはすぐに変わります。
 
 規格が対象としない設備には **ベースライン相対(Baseline-relative)** モードを使えます。設備自身のベースライン
 (例: 正常時の速度 RMS)に A/B、B/C、C/D の 3 つの倍率を掛けて境界値を作ります。既定の倍率 1.25、1.5、2 では
@@ -95,6 +98,7 @@ msg.bands = [
 エンベロープスペクトルを計算します。構造共振の周辺帯域(既定 500–2000 Hz)でバンドパスしたあと、
 ヒルベルト変換で復調し、その振幅スペクトルを求めます。転動体が軸受の欠陥上を通過するときのような
 繰り返し衝撃は、その繰り返し周波数のピークとして現れます。`msg.band = [low, high]` で帯域を上書きできます。
+`msg.band = 'auto'` はメッセージごとに 500 Hz~10 kHz で最も衝撃的な帯域を選びます。
 
 ### diagnose
 
@@ -106,9 +110,13 @@ msg.bands = [
 - **軸受欠陥**: 軸受の形状値(ボール数、ボール径・ピッチ径、接触角)またはカタログの欠陥次数から BPFO、BPFI、
   BSF、FTF を計算し、それぞれのエンベロープ振幅、周囲のバックグラウンドに対する比、連続する高調波の数を
   出力します。`msg.bearing` で設定を上書きできます。
+  約 45 回転より長い記録では、比と高調波の数を 30 回転ごとに区切った平均から求めるため、記録が長いほど結果が安定します。
+  振幅は記録全体から求めます。
 - **判定**(任意): 欠陥周波数の 1x と 2x がともに際立つと `outer-race`、`inner-race`、`ball`、`cage`
   (高調波が 3 本以上、または内輪欠陥に 1X の側帯波が見えれば high)、1X が支配的なら `unbalance`、
   2X が大きければ `misalignment`。
+  ボールの欠陥は 1 回転ごとに内輪と外輪に 1 回ずつ当たるため、`ball` は 2x と 4x が際立つ場合も判定します。
+  欠陥周波数が回転速度の倍数と重なる場合(例: 6203 の BSF は 1.99X)は、その判定を保留して警告を残します。
   平坦な信号やエネルギーが 0 の信号は `warnings` に項目を残すだけで、判定は出しません。
   入力は加速度(g、m/s²)、速度(mm/s、in/s)、変位(µm、mil)のいずれも使え、軸成分は入力単位にかかわらず
   常に mm/s RMS で報告します。速度入力ではエンベロープ解析の衝撃感度が下がるという警告を、変位入力では
@@ -132,13 +140,15 @@ msg.bands = [
 > 出発点なので、正常な設備と欠陥のある設備のデータで現場に合わせて調整してください。エンベロープ帯域には
 > 衝撃で励振される共振が含まれている必要があります。BSF はボール自転周波数の 1 倍を基準としており、
 > カタログによってはその 2 倍の値を載せているものもあります。
+> 公開データでは内輪・外輪の欠陥は半数以上を検出しましたが、ボールの欠陥はほとんど見逃しました。
+> [ベンチマークとその限界](https://github.com/HanJaemin-kr/node-red-contrib-vibration/blob/main/bench/README.md#limits-of-these-results)を参照してください。
 
 ### trend
 
 数値の特徴量を時間の経過とともに追跡し、変化の速さを報告します。例えば `features` の `velocityRms` や `diagnose` の `bearing.BPFO.ratio` です(入力プロパティに `payload.velocityRms` を設定)。履歴は `msg.topic` ごとに保持されます。出力は `msg.payload = { value, ewma, slopePerHour, count }` です。
 
 - `ewma` は指数加重移動平均です(平滑化係数 0〜1、既定 0.2)。
-- `slopePerHour` は、直近 N サンプルまたは分・時間単位の時間範囲のウィンドウに対する、1時間あたりの値の単位での最小二乗法による傾きです。ウィンドウ内に時刻の異なる点が2つ入るまでは `null` です。
+- `slopePerHour` は、直近 N サンプルまたは分・時間単位の時間範囲のウィンドウに対する、1時間あたりの値の単位での最小二乗法による傾きです。ウィンドウ内に時刻の異なる点が2つ入るまでは `null` です。**flat** 形式では、`null` または有限の数でない間は `slopePerHour` を出力しません。
 - `msg.timestamp`(ミリ秒、Date、または日付文字列)で値の時刻を指定できます。指定しない場合は到着時刻が使われます。`msg.reset` でそのトピックの履歴を消去します。
 
 再起動後も履歴を保持するには、「Keep the history in the node context」を有効にし、永続化されるコンテキストストア(`settings.js` の `contextStorage`)を使ってください。既定のメモリ内ストアでは再起動時に失われます。
@@ -153,7 +163,7 @@ vibrationMaxSamples: 2097152,
 
 ### 結果の保存とチャート表示
 
-`features`、`fft`、`envelope`、`diagnose` には Format オプションがあります(既定は object で、従来どおりです)。
+`features`、`fft`、`envelope`、`diagnose`、`trend` には Format オプションがあります(既定は object で、従来どおりです)。
 
 - **Flat numbers**: `msg.payload` を数値だけのフラットなオブジェクトとして書き出します。例えば `rms`、`peak1_freq`、`peak1_amp`、`x1`、`BPFO_ratio`、そして `diagnose` では `level_outer_race` のような `level_<fault>`(0: なし、1: medium、2: high)と `worstLevel` です。`msg.tags` には `msg.topic`(文字列、数値、真偽値)から `topic` が入り、フローで先に設定されたタグは保持されます。[node-red-contrib-influxdb](https://flows.nodered.org/node/node-red-contrib-influxdb) で使う場合は、change ノードで結合し(`msg.payload` = JSONata `[payload, tags]`)、influxdb out ノードに接続してください。
 - **Series**(`fft` と `envelope`): `[{ x: frequency, y: amplitude }]` を書き出します。「Up to」周波数で制限され、Dashboard 2 のチャート用です。
