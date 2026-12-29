@@ -1,0 +1,101 @@
+name: OSC mongodb check
+on:
+  workflow_dispatch:
+    inputs:
+      target_ref: { description: '40-character commit SHA', required: true, type: string }
+permissions:
+  contents: read
+jobs:
+  mongodb:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    services:
+      mongo:
+        image: mongo:8
+        ports: ['27017:27017']
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        ref: ${{ inputs.target_ref }}
+        persist-credentials: false
+    - uses: actions/setup-node@v4
+      with: { node-version: 24 }
+    - name: Provenance
+      run: |
+        echo "tested_target_ref=${{ inputs.target_ref }}"
+        printf 'checked-out SHA: %s\n' "$(git rev-parse HEAD)"
+    - name: Install
+      run: |
+        npm ci --no-audit --no-fund
+        mkdir -p /tmp/nr /tmp/shot
+        cd /tmp/nr && echo '{"name":"nr","version":"0.0.0"}' > package.json
+        npm i --no-audit --no-fund node-red-contrib-mongodb4@3.4.0 "$GITHUB_WORKSPACE"
+        cd /tmp/shot && npm init -y >/dev/null && npm i --no-audit --no-fund --silent puppeteer-core@24
+    - name: The example into a time series collection
+      run: |
+        docker exec $(docker ps -q --filter ancestor=mongo:8) mongosh --quiet vib --eval "$(sed -n '/^```js$/,/^```$/p' README.md | grep '^db\.')"
+        cat > /tmp/nr/flow.py <<'P'
+        import json
+        f = json.load(open('examples/mongodb.json'))
+        end = [n for n in f if n['type'] == 'debug'][0]
+        tab = [n for n in f if n['type'] == 'tab'][0]['id']
+        f.append({'id': 'client', 'type': 'mongodb4-client', 'protocol': 'mongodb', 'hostname': '127.0.0.1', 'port': '27017', 'dbName': 'vib', 'uriTabActive': 'tab-uri-simple', 'authMechanism': '', 'advanced': '{}'})
+        f.append({'id': 'insert', 'type': 'mongodb4', 'z': tab, 'clientNode': 'client', 'mode': 'collection', 'collection': 'vibration', 'operation': 'insertOne', 'output': 'toArray', 'maxTimeMS': '0', 'x': 890, 'y': 240, 'wires': [[]]})
+        for n in f:
+            if n['type'].startswith('vibration-'): n['wires'][0].append('insert')
+        json.dump(f, open('/tmp/nr/flows.json', 'w'))
+        P
+        python3 /tmp/nr/flow.py
+        nohup npx node-red --userDir /tmp/nr --port 1880 /tmp/nr/flows.json > /tmp/nr/log.txt 2>&1 &
+        sleep 25
+        cat /tmp/nr/log.txt
+        cat > /tmp/nr/q.js <<'J'
+        print('count', db.vibration.countDocuments());
+        print('ts type', JSON.stringify(db.vibration.aggregate([{ $group: { _id: { $type: '$ts' }, n: { $sum: 1 } } }]).toArray()));
+        db.vibration.aggregate([{ $sort: { ts: -1 } }, { $group: { _id: '$meta', n: { $sum: 1 } } }]).forEach(d => print(JSON.stringify(d)));
+        print('one time per measurement', JSON.stringify(db.vibration.aggregate([{ $group: { _id: '$ts', n: { $sum: 1 } } }]).toArray()));
+        const d = db.vibration.find({ 'meta.topic': 'pump-1', 'meta.node': 'vibration-diagnose' }).sort({ ts: -1 }).limit(1).toArray()[0];
+        print(EJSON.stringify(d).slice(0, 1500));
+        const f = db.vibration.findOne({ fft: { $exists: true } });
+        print('bins', f.fft.spectrum.length, JSON.stringify(f.fft.spectrum.slice(0, 3)));
+        print('plan', JSON.stringify(db.vibration.find({ 'meta.topic': 'pump-1', 'meta.node': 'vibration-fft' }).sort({ ts: -1 }).explain().stages ? 'stages' : 'plain'), JSON.stringify(db.vibration.getIndexes()));
+        J
+        docker exec -i $(docker ps -q --filter ancestor=mongo:8) mongosh --quiet vib < /tmp/nr/q.js
+        docker exec $(docker ps -q --filter ancestor=mongo:8) mongosh --quiet vib --eval 'if (db.vibration.countDocuments({ ts: { $type: "date" } }) < 3) { quit(1) }'
+    - name: Pictures of the dialog
+      run: |
+        cat > /tmp/shot/shot.js <<'J'
+        const p = require('puppeteer-core');
+        (async () => {
+          const b = await p.launch({ executablePath: '/usr/bin/google-chrome', args: ['--no-sandbox'] });
+          const page = await b.newPage();
+          await page.setViewport({ width: 1400, height: 1000 });
+          await page.goto('http://localhost:1880/', { waitUntil: 'load' });
+          await page.waitForFunction(() => window.RED && RED.nodes && RED.nodes.node('c4d2a30000000004'), { timeout: 60000 });
+          await new Promise(r => setTimeout(r, 4000));
+          for (const [id, name] of [['c4d2a30000000004', 'fft'], ['c4d2a30000000003', 'features']]) {
+            await page.evaluate(i => RED.editor.edit(RED.nodes.node(i)), id);
+            await new Promise(r => setTimeout(r, 1500));
+            const seen = () => page.evaluate(() => ({ valid: !document.querySelector('.red-ui-tray .input-error'), format: $('#node-input-format').val(), bins: $('#node-input-maxBins').is(':visible') ? $('#node-input-maxBins').val() : null, upto: $('#node-input-maxFrequency').is(':visible') }));
+            console.log(name, JSON.stringify(await seen()));
+            await page.screenshot({ path: '/tmp/shot/' + name + '.png' });
+            if (name === 'fft') {
+              for (const f of ['object', 'series', 'flat', 'document']) {
+                await page.evaluate(v => $('#node-input-format').val(v).trigger('change'), f);
+                console.log(' ', JSON.stringify(await seen()));
+              }
+              await page.evaluate(() => $('#node-input-includeSpectrum').prop('checked', false).trigger('change'));
+              console.log('  no spectrum', JSON.stringify(await seen()));
+            }
+            await page.evaluate(() => $('#node-dialog-cancel').click());
+            await new Promise(r => setTimeout(r, 1500));
+          }
+          await b.close();
+        })().catch(e => { console.error(e); process.exit(1); });
+        J
+        node /tmp/shot/shot.js
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: shot
+        path: /tmp/shot/*.png
