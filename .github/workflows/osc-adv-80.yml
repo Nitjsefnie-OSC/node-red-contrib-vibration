@@ -1,0 +1,61 @@
+# OSC: the four public datasets with and without --average-short.
+name: OSC bench of 80
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_ref:
+        description: '40-character commit SHA'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    name: bench ${{ matrix.set }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - { set: cwru, seconds: '1.25 1.45 5' }
+        - { set: cwru-fan-end, seconds: '1.25 1.45 5' }
+        - { set: mfpt, seconds: '1.25 1.45 5' }
+        - { set: upm-spherical, seconds: '3.7 4 5' }
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        ref: ${{ inputs.target_ref }}
+        persist-credentials: false
+    - name: Provenance
+      run: |
+        printf 'checked-out SHA: %s\n' "$(git rev-parse HEAD)"
+    - uses: actions/setup-node@v4
+      with:
+        node-version: 24
+    - uses: actions/cache@v4
+      with:
+        path: bench/data
+        key: bench-${{ matrix.set }}-${{ hashFiles(format('bench/datasets/{0}.json', matrix.set)) }}
+    - name: Download
+      run: |
+        # Zenodo refuses the download of a branch older than #81.
+        curl -sSfL --max-time 60 https://raw.githubusercontent.com/HanJaemin-kr/node-red-contrib-vibration/main/bench/lib/manifest.js -o bench/lib/manifest.js
+        for i in 1 2 3 4; do
+          node bench/run.js bench/datasets/${{ matrix.set }}.json --download --seconds 1 > /dev/null && exit 0
+          sleep 20
+        done
+        exit 1
+    - name: Bench
+      shell: bash
+      run: |
+        mkdir -p out
+        for s in ${{ matrix.seconds }}; do
+          node bench/run.js bench/datasets/${{ matrix.set }}.json --seconds $s --out out/off-$s.md > /dev/null &
+          node bench/run.js bench/datasets/${{ matrix.set }}.json --seconds $s --average-short --out out/on-$s.md > /dev/null &
+        done
+        wait
+        for s in ${{ matrix.seconds }}; do for o in off on; do echo "== ${{ matrix.set }} $s $o"; cat out/$o-$s.md; done; done
